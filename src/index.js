@@ -6,75 +6,94 @@ function decodeQuotedPrintable(input) {
     );
 }
 
-function extractPlainText(rawText) {
-  const plainMatch = rawText.match(
-    /Content-Type:\s*text\/plain[^\r\n]*[\r\n]+(?:Content-(?:Transfer-Encoding|Disposition):[^\r\n]+[\r\n]+)*[\r\n]*([\s\S]*?)(?=\r?\n--|\r?\n\r?\n--|$)/i
-  );
-
-  let body = plainMatch
-    ? plainMatch[1]
-    : rawText.split(/\r?\n\r?\n/).slice(1).join("\n\n");
-
-  const isQuotedPrintable =
-    /Content-Transfer-Encoding:\s*quoted-printable/i.test(
-      plainMatch ? plainMatch[0] : rawText
-    );
-
-  if (isQuotedPrintable) {
-    body = decodeQuotedPrintable(body);
+function decodeBody(partText, headersBlock) {
+  let text = partText;
+  if (/Content-Transfer-Encoding:\s*quoted-printable/i.test(headersBlock)) {
+    text = decodeQuotedPrintable(text);
+  } else if (/Content-Transfer-Encoding:\s*base64/i.test(headersBlock)) {
+    try {
+      text = atob(text.replace(/\s+/g, ""));
+    } catch {
+      // Keep raw if malformed base64
+    }
   }
+  return text;
+}
 
-  body = body
+function stripHtml(html) {
+  return html
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
-    .replace(/\r?\n[ \t]*\r?\n/g, "\n")
-    .replace(/[ \t]+/g, " ")
-    .trim();
-
-  return body.slice(0, 1000) || "(empty body)";
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
 }
 
-export default {
-  async email(message, env, ctx) {
-    const subject = (message.headers.get("subject") || "(no subject)").slice(0, 256);
-    const rawText = await new Response(message.raw).text();
-    const cleanBody = extractPlainText(rawText);
+function extractPlainText(rawText) {
+  const boundaryMatch = rawText.match(/boundary="?([^"\r\n;]+)"?/i);
 
-    const payload = {
-      username: "Cloudflare Mail",
-      embeds: [
-        {
-          title: subject,
-          color: 0xf48120,
-          fields: [
-            { name: "From", value: (message.from || "(unknown)").slice(0, 1024), inline: true },
-            { name: "To", value: (message.to || "contact@guroo.tech").slice(0, 1024), inline: true },
-            { name: "Body", value: cleanBody, inline: false },
-          ],
-          timestamp: new Date().toISOString(),
-        },
-      ],
-    };
+  if (boundaryMatch) {
+    const boundary = boundaryMatch[1];
+    const parts = rawText.split(new RegExp(`--${escapeRegExp(boundary)}(?:--)?`));
 
-    ctx.waitUntil(
-      (async () => {
-        const res = await fetch(env.DISCORD_WEBHOOK_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          console.error(`Discord webhook failed (${res.status}): ${await res.text()}`);
-        }
-      })()
-    );
+    let plainFallback = "";
+    let htmlFallback = "";
 
-    // Optional: keep a copy in Gmail
-    await message.forward("root.edu.agents@gmail.com");
-  },
-};
+    for (const part of parts) {
+      const splitIdx = part.search(/\r?\n\r?\n/);
+      if (splitIdx === -1) continue;
+
+      const headersBlock = part.slice(0, splitIdx);
+      const bodyBlock = part.slice(splitIdx).replace(/^\r?\n\r?\n/, "");
+
+      // Recurse if this part is itself a nested multipart container
+      if (/Content-Type:\s*multipart\//i.test(headersBlock)) {
+        const nested = extractPlainText(part);
+        if (nested && nested !== "(empty body)") return nested;
+        continue;
+      }
+
+      if (/Content-Type:\s*text\/plain/i.test(headersBlock) && !plainFallback) {
+        plainFallback = decodeBody(bodyBlock, headersBlock);
+      } else if (/Content-Type:\s*text\/html/i.test(headersBlock) && !htmlFallback) {
+        htmlFallback = stripHtml(decodeBody(bodyBlock, headersBlock));
+      }
+    }
+
+    const chosen = plainFallback || htmlFallback;
+    if (chosen) {
+      return chosen
+        .replace(/\r?\n[ \t]*\r?\n/g, "\n")
+        .replace(/[ \t]+/g, " ")
+        .trim()
+        .slice(0, 1000);
+    }
+  }
+
+  // Single-part fallback
+  const splitIdx = rawText.search(/\r?\n\r?\n/);
+  const headersBlock = splitIdx === -1 ? "" : rawText.slice(0, splitIdx);
+  let body = splitIdx === -1 ? rawText : rawText.slice(splitIdx).replace(/^\r?\n\r?\n/, "");
+  body = decodeBody(body, headersBlock);
+  if (/Content-Type:\s*text\/html/i.test(headersBlock)) {
+    body = stripHtml(body);
+  }
+
+  return (
+    body
+      .replace(/\r?\n[ \t]*\r?\n/g, "\n")
+      .replace(/[ \t]+/g, " ")
+      .trim()
+      .slice(0, 1000) || "(empty body)"
+  );
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
