@@ -75,6 +75,6 @@ export default {
     );
 
     // Optional: keep a copy in Gmail
-    // await message.forward("root.edu.agents@gmail.com");
+    await message.forward("root.edu.agents@gmail.com");
   },
 };
